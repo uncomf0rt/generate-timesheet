@@ -218,7 +218,7 @@ export function detectPlaintextMigrationNeeded(): boolean {
 
 export function readPlaintextForMigration(): SecurePayload {
   const configRaw = localStorage.getItem('timesheet-config');
-  const configParsed = configRaw ? safeJson(configRaw) : {};
+  const configParsed = configRaw ? safeJson<Record<string, any>>(configRaw) : {};
 
   const jiraTokenRaw = localStorage.getItem('jira_token');
   const jiraToken = jiraTokenRaw ? safeJson<OAuthToken>(jiraTokenRaw) : undefined;
