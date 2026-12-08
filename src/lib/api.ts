@@ -16,42 +16,13 @@ export const parseEmails = (input: string): string[] =>
 
 // Jira OAuth endpoints
 export const initiateJiraOAuth = async () => {
-  try {
-    const { data } = await axios.get('/api/auth/jira/authorize-url');
-    return data.url as string;
-  } catch (error: any) {
-    const code = error.response?.data?.error;
-    if (code === 'client_not_configured') {
-      const missing = error.response?.data?.missing ?? [];
-      throw new Error(`Konfigurasi Jira di server belum lengkap (${missing.join(', ')}).`);
-    }
-    throw new Error('Gagal memulai koneksi ke Jira. Silakan coba lagi.');
-  }
+  const { data } = await axios.get('/api/auth/jira/authorize-url');
+  return data.url;
 };
 
-/**
- * Fetch the token issued by the OAuth callback.
- *
- * The server keeps it in an httpOnly cookie until we ask for it, so it never
- * appears in a URL. Returns null when there is nothing to hand over.
- */
-export const fetchJiraHandoff = async (): Promise<OAuthToken | null> => {
-  try {
-    const { data } = await axios.post('/api/auth/jira/handoff');
-    return (data.token as OAuthToken) ?? null;
-  } catch (error: any) {
-    if (error.response?.status === 404) return null;
-    throw error;
-  }
-};
-
-/** Tell the server the token has been stored safely and the cookie can go. */
-export const ackJiraHandoff = async (): Promise<void> => {
-  try {
-    await axios.delete('/api/auth/jira/handoff');
-  } catch {
-    // The cookie expires on its own; failing to acknowledge is not fatal.
-  }
+export const retrieveJiraToken = async (state: string) => {
+  const { data } = await axios.post('/api/auth/jira/token', { state });
+  return data.token as OAuthToken;
 };
 
 export const refreshJiraToken = async (refreshToken: string) => {
@@ -111,15 +82,10 @@ export const getJiraTasks = async (config: Config) => {
   const jql = `assignee = currentUser() AND updated >= ${config.startDate} AND updated <= ${config.endDate}`;
 
   try {
-    const { data } = await axios.post(
-      '/api/jira/search',
-      { jql },
-      {
-        headers: {
-          Authorization: `Bearer ${config.jiraToken.access_token}`,
-        },
-      }
-    );
+    const { data } = await axios.post('/api/jira/search', {
+      token: config.jiraToken.access_token,
+      jql,
+    });
     return data.issues;
   } catch (error: any) {
     // If 401 (token expired/invalid), throw specific error so caller can handle
