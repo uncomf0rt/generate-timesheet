@@ -3,7 +3,9 @@ import { NextRequest } from 'next/server';
 
 export async function POST(req: NextRequest) {
   try {
-    const { token, jql } = await req.json();
+    const authHeader = req.headers.get('authorization');
+    const token = authHeader?.startsWith('Bearer ') ? authHeader.replace('Bearer ', '') : null;
+    const { jql } = await req.json();
 
     if (!token) {
       return Response.json({ error: 'Invalid token' }, { status: 401 });

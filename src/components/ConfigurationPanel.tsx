@@ -27,6 +27,9 @@ interface Props {
   jiraToken?: OAuthToken;
   onJiraLogin: () => void;
   onJiraLogout: () => void;
+  onCheckJiraHandoff?: () => void;
+  /** Refresh the stored token. Resolves false when it could not be refreshed. */
+  onRefreshJiraToken?: () => Promise<boolean>;
   jiraLoginLoading?: boolean;
   employeeInfo: EmployeeInfo;
   onEmployeeInfoChange: (field: keyof EmployeeInfo, value: string) => void;
@@ -36,7 +39,7 @@ interface Props {
   onChangePassphrase?: () => void;
 }
 
-type JiraStatus = 'checking' | 'valid' | 'invalid' | 'disconnected';
+type JiraStatus = 'checking' | 'valid' | 'invalid' | 'offline' | 'disconnected';
 
 const EMPLOYEE_FORM_VISIBLE_KEY = 'timesheet_employee_form_visible';
 const AZURE_JIRA_VISIBLE_KEY = 'timesheet_azure_jira_visible';
@@ -50,6 +53,8 @@ const ConfigurationPanel: React.FC<Props> = ({
   jiraToken,
   onJiraLogin,
   onJiraLogout,
+  onCheckJiraHandoff,
+  onRefreshJiraToken,
   jiraLoginLoading = false,
   employeeInfo,
   onEmployeeInfoChange,
@@ -118,6 +123,13 @@ const ConfigurationPanel: React.FC<Props> = ({
   // STATE HOOKS - Jira
   // ============================================================================
   const [jiraStatus, setJiraStatus] = useState<JiraStatus>('disconnected');
+  // How many times we tried to auto-refresh the token — keeps a rejected
+  // token from looping between refresh and health check.
+  const autoRefreshCountRef = useRef(0);
+  // The refresh callback is recreated on every render of the parent, so it is
+  // kept in a ref instead of being an effect dependency.
+  const refreshHandlerRef = useRef(onRefreshJiraToken);
+  refreshHandlerRef.current = onRefreshJiraToken;
 
   // ============================================================================
   // REF HOOKS
@@ -151,30 +163,65 @@ const ConfigurationPanel: React.FC<Props> = ({
   // EFFECT HOOKS - Grouped by purpose
   // ============================================================================
 
-  // Effect: Check Jira token health on mount and when token changes
-  useEffect(() => {
-    const checkJiraHealth = async () => {
-      if (!jiraToken?.access_token) {
-        setJiraStatus('disconnected');
+  // Check the Jira token health. Re-runs whenever the token changes, and can
+  // be triggered by hand from the "Cek Lagi" button.
+  const runHealthCheck = useCallback(async () => {
+    if (!jiraToken?.access_token) {
+      setJiraStatus('disconnected');
+      return;
+    }
+
+    setJiraStatus('checking');
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 10_000);
+
+    try {
+      const res = await fetch('/api/jira/health', {
+        headers: {
+          Authorization: `Bearer ${jiraToken.access_token}`,
+        },
+        signal: controller.signal,
+      });
+      const data = await res.json().catch(() => null);
+
+      if (res.ok && data?.valid) {
+        autoRefreshCountRef.current = 0;
+        setJiraStatus('valid');
         return;
       }
 
-      setJiraStatus('checking');
-      try {
-        const res = await fetch('/api/jira/health', {
-          headers: {
-            Authorization: `Bearer ${jiraToken.access_token}`,
-          },
-        });
-        const data = await res.json();
-        setJiraStatus(data.valid ? 'valid' : 'invalid');
-      } catch {
+      if (res.status === 401) {
+        // The token was rejected — it may have expired or been revoked. Try a
+        // refresh before asking the user to reconnect: Atlassian rotates
+        // refresh tokens, so the new one has to be persisted by the caller.
+        if (
+          jiraToken.refresh_token &&
+          refreshHandlerRef.current &&
+          autoRefreshCountRef.current < 2
+        ) {
+          autoRefreshCountRef.current += 1;
+          const refreshed = await refreshHandlerRef.current();
+          // A new token means another run with the refreshed credentials.
+          if (refreshed) return;
+        }
         setJiraStatus('invalid');
+        return;
       }
-    };
 
-    checkJiraHealth();
+      // Network trouble or an upstream failure — not the same as an
+      // expired token, so it gets its own message.
+      setJiraStatus('offline');
+    } catch {
+      setJiraStatus('offline');
+    } finally {
+      clearTimeout(timeout);
+    }
   }, [jiraToken]);
+
+  // Effect: Check Jira token health on mount and when token changes
+  useEffect(() => {
+    void runHealthCheck();
+  }, [runHealthCheck]);
 
   // Effect: Close dropdown on outside click
   useEffect(() => {
@@ -452,19 +499,21 @@ const ConfigurationPanel: React.FC<Props> = ({
       <div className="border border-[#E5E2D9] rounded-2xl">
         <button
           onClick={() => setAzureJiraVisible(!azureJiraVisible)}
+          aria-expanded={azureJiraVisible}
+          aria-controls="azure-jira-panel"
           className="w-full flex items-center justify-between px-6 py-4 bg-[#EAE7DF] hover:bg-[#E0DDD5] transition-colors rounded-2xl"
         >
           <span className="text-xs font-bold uppercase tracking-widest text-[#5A6355]">
             Azure DevOps & Jira
           </span>
           {azureJiraVisible ? (
-            <ChevronUp className="w-4 h-4 text-[#5A6355]" />
+            <ChevronUp className="w-4 h-4 text-[#5A6355]" aria-hidden="true" />
           ) : (
-            <ChevronDown className="w-4 h-4 text-[#5A6355]" />
+            <ChevronDown className="w-4 h-4 text-[#5A6355]" aria-hidden="true" />
           )}
         </button>
         {azureJiraVisible && (
-          <div className="p-6 bg-white">
+          <div id="azure-jira-panel" className="p-6 bg-white">
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-10">
               {/* Azure DevOps Section */}
               <div>
@@ -602,86 +651,104 @@ const ConfigurationPanel: React.FC<Props> = ({
                 </h3>
                 <div className="space-y-5">
                   {/* Jira OAuth Status */}
-                  {jiraStatus === 'checking' && (
-                    <div className="bg-[#F8F7F3] border border-[#E5E2D9] rounded-2xl p-4 flex items-center gap-2">
-                      <Loader2 className="w-4 h-4 animate-spin text-[#9A958A]" />
-                      <span className="text-sm text-[#9A958A]">Checking Jira connection...</span>
-                    </div>
-                  )}
-                  {jiraStatus === 'valid' && (
-                    <div className="bg-[#E7F5E4] border border-[#5A6355]/20 rounded-2xl p-4 flex items-center justify-between">
-                      <div className="flex items-center gap-2">
-                        <CheckCircle className="w-5 h-5 text-[#5A6355]" />
-                        <span className="text-sm font-semibold text-[#5A6355]">
-                          Connected to Jira
-                        </span>
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    aria-atomic="true"
+                    tabIndex={-1}
+                    className="outline-none"
+                  >
+                    {jiraStatus === 'checking' && (
+                      <div className="bg-[#F8F7F3] border border-[#E5E2D9] rounded-2xl p-4 flex items-center gap-2">
+                        <Loader2
+                          className="w-4 h-4 animate-spin text-[#9A958A]"
+                          aria-hidden="true"
+                        />
+                        <span className="text-sm text-[#9A958A]">Memeriksa koneksi Jira...</span>
                       </div>
-                      <button
-                        onClick={onJiraLogout}
-                        className="text-xs font-bold text-[#5A6355] hover:underline flex items-center gap-1"
-                      >
-                        <LogOut className="w-3 h-3" />
-                        Disconnect
-                      </button>
-                    </div>
-                  )}
-                  {jiraStatus === 'invalid' && (
-                    <div className="bg-[#FAF1E0] border border-[#D4B987] rounded-2xl p-4 flex items-center justify-between">
-                      <div className="flex items-center gap-2">
-                        <AlertTriangle className="w-5 h-5 text-[#7C5F2E]" />
-                        <span className="text-sm font-semibold text-[#5C4A2A]">
-                          Jira needs re-authentication
-                        </span>
+                    )}
+                    {jiraStatus === 'valid' && (
+                      <div className="bg-[#E7F5E4] border border-[#5A6355]/20 rounded-2xl p-4 flex items-center justify-between gap-3">
+                        <div className="flex items-center gap-2">
+                          <CheckCircle className="w-5 h-5 text-[#5A6355]" aria-hidden="true" />
+                          <span className="text-sm font-semibold text-[#5A6355]">
+                            Terhubung ke Jira
+                          </span>
+                        </div>
+                        <button
+                          onClick={onJiraLogout}
+                          className="text-xs font-bold text-[#5A6355] hover:underline flex items-center gap-1"
+                        >
+                          <LogOut className="w-3 h-3" aria-hidden="true" />
+                          Putuskan
+                        </button>
                       </div>
-                      <button
-                        onClick={onJiraLogin}
-                        disabled={jiraLoginLoading}
-                        className="text-xs font-bold text-[#7C5F2E] hover:underline flex items-center gap-1"
-                      >
-                        <LogIn className="w-3 h-3" />
-                        Reconnect
-                      </button>
-                    </div>
-                  )}
-                  {jiraStatus === 'disconnected' && (
-                    <button
-                      onClick={onJiraLogin}
-                      disabled={jiraLoginLoading}
-                      className="w-full px-4 py-3 rounded-2xl bg-[#A4B494] text-white text-sm font-bold uppercase tracking-wider flex items-center justify-center gap-2 hover:bg-[#94A484] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
-                    >
-                      {jiraLoginLoading ? (
-                        <>
-                          <svg
-                            aria-label="Loading"
-                            className="animate-spin h-4 w-4"
-                            xmlns="http://www.w3.org/2000/svg"
-                            fill="none"
-                            viewBox="0 0 24 24"
+                    )}
+                    {jiraStatus === 'invalid' && (
+                      <div className="bg-[#FAF1E0] border border-[#D4B987] rounded-2xl p-4 flex items-center justify-between gap-3">
+                        <div className="flex items-center gap-2">
+                          <AlertTriangle className="w-5 h-5 text-[#7C5F2E]" aria-hidden="true" />
+                          <span className="text-sm font-semibold text-[#5C4A2A]">
+                            Jira perlu dihubungkan kembali
+                          </span>
+                        </div>
+                        <button
+                          onClick={onJiraLogin}
+                          disabled={jiraLoginLoading}
+                          className="text-xs font-bold text-[#7C5F2E] hover:underline flex items-center gap-1 disabled:opacity-50"
+                        >
+                          <LogIn className="w-3 h-3" aria-hidden="true" />
+                          Hubungkan Lagi
+                        </button>
+                      </div>
+                    )}
+                    {jiraStatus === 'offline' && (
+                      <div className="bg-[#F8F7F3] border border-[#E5E2D9] rounded-2xl p-4 flex items-center justify-between gap-3">
+                        <div className="flex items-center gap-2">
+                          <AlertTriangle className="w-5 h-5 text-[#9A958A]" aria-hidden="true" />
+                          <span className="text-sm text-[#5C4A2A]">
+                            Tidak dapat menghubungi server Jira
+                          </span>
+                        </div>
+                        <button
+                          onClick={() => void runHealthCheck()}
+                          className="text-xs font-bold text-[#7C5F2E] hover:underline"
+                        >
+                          Cek Lagi
+                        </button>
+                      </div>
+                    )}
+                    {jiraStatus === 'disconnected' && (
+                      <div className="space-y-3">
+                        <button
+                          onClick={onJiraLogin}
+                          disabled={jiraLoginLoading}
+                          aria-busy={jiraLoginLoading}
+                          className="w-full px-4 py-3 rounded-2xl bg-[#A4B494] text-white text-sm font-bold uppercase tracking-wider flex items-center justify-center gap-2 hover:bg-[#94A484] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                        >
+                          {jiraLoginLoading ? (
+                            <>
+                              <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                              Menghubungkan...
+                            </>
+                          ) : (
+                            <>
+                              <LogIn className="w-4 h-4" aria-hidden="true" />
+                              Hubungkan dengan Jira
+                            </>
+                          )}
+                        </button>
+                        {onCheckJiraHandoff && (
+                          <button
+                            onClick={onCheckJiraHandoff}
+                            className="w-full text-xs font-bold text-[#7C5F2E] hover:underline"
                           >
-                            <circle
-                              className="opacity-25"
-                              cx="12"
-                              cy="12"
-                              r="10"
-                              stroke="currentColor"
-                              strokeWidth="4"
-                            />
-                            <path
-                              className="opacity-75"
-                              fill="currentColor"
-                              d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
-                            />
-                          </svg>
-                          Connecting...
-                        </>
-                      ) : (
-                        <>
-                          <LogIn className="w-4 h-4" />
-                          Sign in with Jira
-                        </>
-                      )}
-                    </button>
-                  )}
+                            Sudah menyetujui di tab lain? Cek lagi
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 </div>
               </div>
             </div>
