@@ -13,5 +13,3 @@ package-lock.json
 .trae/
 next-env.d.ts
 pnpm-lock.yaml
-# Playwright MCP output
-.playwright-mcp/

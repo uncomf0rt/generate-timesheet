@@ -11,8 +11,7 @@ import { SignatureInput } from '@/components/SignatureInput';
 import * as api from '@/lib/api';
 import { exportToPDF } from '@/lib/exportUtils';
 import { generateTimesheetData } from '@/lib/generator';
-import { jiraErrorMessage } from '@/lib/jiraErrors';
-import { clearJiraToken, ensureJiraTokenValid, isTokenExpired } from '@/lib/oauthUtils';
+import { clearJiraToken } from '@/lib/oauthUtils';
 import {
   changePassphrase,
   detectPlaintextMigrationNeeded,
@@ -57,10 +56,6 @@ export default function App() {
   const [endDate, setEndDate] = useState('');
   const [jiraLoginLoading, setJiraLoginLoading] = useState(false);
   const [oauthError, setOauthError] = useState<string | null>(null);
-  // Token handed over by the OAuth callback — kept in memory until the
-  // passphrase gate is open and it can be written to the encrypted envelope.
-  const [pendingJiraToken, setPendingJiraToken] = useState<OAuthToken | null>(null);
-  const storedHandoffRef = useRef<OAuthToken | null>(null);
 
   const [records, setRecords] = useState<{
     records: DayRecord[];
@@ -109,122 +104,31 @@ export default function App() {
   }, [cryptoKey, payload]);
 
   // ============================================================================
-  // EFFECT - OAuth return (runs whether or not the passphrase gate is open)
+  // EFFECT - OAuth callback (URL-bounce from /api/auth/jira/callback)
   // ============================================================================
   useEffect(() => {
+    if (!cryptoKey || !payload) return;
     const params = new URLSearchParams(window.location.search);
-    const errorCode = params.get('jira_error');
-    const hasHandoff = params.get('jira_handoff') === '1';
+    const jiraTokenParam = params.get('jira_token');
+    if (!jiraTokenParam) return;
 
-    // Older builds put the token in the URL. Scrub it so the leak is not kept
-    // alive by a stale bookmark, but never use it.
-    if (params.get('jira_token')) {
+    try {
+      const parsed = JSON.parse(decodeURIComponent(jiraTokenParam)) as OAuthToken;
+      setPayload({ ...payload, jiraToken: parsed });
+      window.history.replaceState({}, document.title, '/');
+    } catch (_e) {
+      setOAuthError('Failed to parse Jira token from callback URL.');
       window.history.replaceState({}, document.title, '/');
     }
-
-    if (errorCode) {
-      window.history.replaceState({}, document.title, '/');
-      const message = jiraErrorMessage(errorCode);
-      setOauthError(message);
-      void Swal.fire({
-        icon: 'error',
-        title: 'Koneksi Jira Gagal',
-        text: message,
-        confirmButtonText: 'OK',
-      });
-      return;
-    }
-
-    if (hasHandoff) {
-      window.history.replaceState({}, document.title, '/');
-    }
-
-    // The token waits in an httpOnly cookie until we pick it up. This also
-    // covers the case where the user approved the request somewhere else.
-    void api
-      .fetchJiraHandoff()
-      .then((token) => {
-        if (token) setPendingJiraToken(token);
-      })
-      .catch(() => {
-        // No pending handoff — nothing to do.
-      });
-  }, []);
-
-  // ============================================================================
-  // EFFECT - Move the handed-over token into the encrypted envelope
-  // ============================================================================
-  useEffect(() => {
-    if (!cryptoKey || !payload || !pendingJiraToken) return;
-    if (storedHandoffRef.current === pendingJiraToken) return;
-
-    // The same token may be handed over again after a reload — it is already
-    // stored, so there is nothing to announce.
-    const alreadyStored = payload.jiraToken?.access_token === pendingJiraToken.access_token;
-
-    let cancelled = false;
-    const next: SecurePayload = { ...payload, jiraToken: pendingJiraToken };
-
-    (async () => {
-      try {
-        // Written straight to the envelope: the debounced save above can drop
-        // its last write when the app is locked before it fires.
-        await savePayload(cryptoKey, next);
-        if (cancelled) return;
-        storedHandoffRef.current = pendingJiraToken;
-        setPayload(next);
-        setPendingJiraToken(null);
-        await api.ackJiraHandoff();
-        if (alreadyStored) return;
-        await Swal.fire({
-          icon: 'success',
-          title: 'Berhasil Terhubung ke Jira',
-          text: 'Token Jira tersimpan terenkripsi di browser ini.',
-          confirmButtonText: 'OK',
-        });
-      } catch (error) {
-        console.error('Failed to store the Jira token:', error);
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [cryptoKey, payload, pendingJiraToken]);
+  }, [cryptoKey, payload]);
 
   // ============================================================================
   // HANDLERS
   // ============================================================================
 
-  const handleUnlock = async (key: CryptoKey, unlockedPayload: SecurePayload) => {
+  const handleUnlock = (key: CryptoKey, unlockedPayload: SecurePayload) => {
     setCryptoKey(key);
     setPayload(unlockedPayload);
-
-    // A token that expired while the app was closed is refreshed here so the
-    // user does not have to reconnect by hand.
-    const stored = unlockedPayload.jiraToken;
-    if (!stored || !isTokenExpired(stored)) return;
-
-    const fresh = await ensureJiraTokenValid(stored);
-    if (fresh) {
-      const next = { ...unlockedPayload, jiraToken: fresh };
-      await savePayload(key, next);
-      setPayload(next);
-      return;
-    }
-
-    if (stored.refresh_token) {
-      // The refresh token is dead — the user has to connect to Jira again.
-      const next = { ...unlockedPayload, jiraToken: undefined };
-      await savePayload(key, next);
-      setPayload(next);
-      void Swal.fire({
-        icon: 'warning',
-        title: 'Sesi Jira Berakhir',
-        text: jiraErrorMessage('invalid_grant'),
-        confirmButtonText: 'OK',
-      });
-    }
   };
 
   const handleMigrationComplete = () => {
@@ -300,76 +204,15 @@ export default function App() {
       const url = await api.initiateJiraOAuth();
       window.location.href = url;
     } catch (error: any) {
+      setOAuthError(`Failed to initiate Jira login: ${error.message}`);
       setJiraLoginLoading(false);
-      const message = error?.message ?? 'Gagal memulai koneksi ke Jira.';
-      setOauthError(message);
-      await Swal.fire({
-        icon: 'error',
-        title: 'Koneksi Jira Gagal',
-        text: message,
-        confirmButtonText: 'OK',
-      });
-    }
-  };
-
-  /** Refresh the stored Jira token and persist the rotated refresh token. */
-  const handleRefreshJiraToken = async (): Promise<boolean> => {
-    if (!cryptoKey || !payload?.jiraToken) return false;
-    // Forced: the token may be rejected by Atlassian before its lifetime ends.
-    const fresh = await ensureJiraTokenValid(payload.jiraToken, { force: true });
-    if (!fresh) return false;
-    const next = { ...payload, jiraToken: fresh };
-    await savePayload(cryptoKey, next);
-    setPayload(next);
-    return true;
-  };
-
-  /** Pick up a token that was approved elsewhere (another tab, another device). */
-  const handleCheckJiraHandoff = async () => {
-    try {
-      const token = await api.fetchJiraHandoff();
-      if (token) {
-        setPendingJiraToken(token);
-        return;
-      }
-      await Swal.fire({
-        icon: 'info',
-        title: 'Belum Ada Persetujuan',
-        text: 'Belum ada persetujuan Jira yang bisa diambil. Silakan ulangi koneksi ke Jira.',
-        confirmButtonText: 'OK',
-      });
-    } catch {
-      await Swal.fire({
-        icon: 'error',
-        title: 'Cek Koneksi Gagal',
-        text: 'Tidak dapat menghubungi server. Silakan coba lagi.',
-        confirmButtonText: 'OK',
-      });
     }
   };
 
   const handleJiraLogout = async () => {
     if (!cryptoKey || !payload) return;
-
-    const confirmed = await Swal.fire({
-      icon: 'question',
-      title: 'Putuskan Koneksi Jira?',
-      text: 'Token Jira akan dihapus dari browser ini. Akses di akun Atlassian Anda juga perlu dicabut manual di pengaturan aplikasi terpasang.',
-      showCancelButton: true,
-      confirmButtonText: 'Ya, putuskan',
-      cancelButtonText: 'Batal',
-    });
-    if (!confirmed.isConfirmed) return;
-
     await clearJiraToken(cryptoKey);
     setPayload({ ...payload, jiraToken: undefined });
-
-    await Swal.fire({
-      icon: 'success',
-      title: 'Koneksi Jira Diputuskan',
-      text: 'Token Jira telah dihapus dari browser ini.',
-      confirmButtonText: 'OK',
-    });
   };
 
   const handleClearSavedData = async () => {
@@ -611,17 +454,13 @@ export default function App() {
       <div className="max-w-6xl mx-auto space-y-12">
         {/* OAuth Error Alert */}
         {oauthError && (
-          <div
-            role="alert"
-            className="bg-[#FBF5F2] border border-[#D7B5AB] rounded-3xl p-4 flex items-start justify-between gap-4"
-          >
+          <div className="bg-[#FBF5F2] border border-[#D7B5AB] rounded-3xl p-4 flex items-start justify-between">
             <p className="text-sm text-[#7C3F35]">{oauthError}</p>
             <button
               onClick={() => setOauthError(null)}
-              aria-label="Tutup pesan"
               className="text-[#9C5C4F] hover:text-[#7C3F35]"
             >
-              <X className="w-5 h-5" aria-hidden="true" />
+              <X className="w-5 h-5" />
             </button>
           </div>
         )}
@@ -676,8 +515,6 @@ export default function App() {
           jiraToken={payload.jiraToken}
           onJiraLogin={handleJiraLogin}
           onJiraLogout={handleJiraLogout}
-          onCheckJiraHandoff={handleCheckJiraHandoff}
-          onRefreshJiraToken={handleRefreshJiraToken}
           jiraLoginLoading={jiraLoginLoading}
           employeeInfo={payload.employeeInfo}
           onEmployeeInfoChange={handleEmployeeInfoChange}

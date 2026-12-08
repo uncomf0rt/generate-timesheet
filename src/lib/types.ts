@@ -1,12 +1,8 @@
 export interface OAuthToken {
   access_token: string;
   refresh_token?: string;
-  /** Lifetime of the access token in seconds, as returned by Atlassian. */
   expires_in?: number;
-  /** Absolute expiry as epoch milliseconds — what expiry checks compare against. */
-  expires_at?: number;
   token_type: string;
-  scope?: string;
 }
 
 export interface JiraOAuthConfig {

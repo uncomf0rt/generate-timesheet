@@ -6,59 +6,37 @@ import type { OAuthToken } from './types';
 const TOKEN_EXPIRY_BUFFER = 5 * 60 * 1000; // 5 minutes before actual expiry
 
 /**
- * Check if a token is expired or about to expire.
- *
- * Atlassian reports `expires_in` as a duration in seconds, so expiry is stored
- * as an absolute timestamp (`expires_at`, epoch ms) when the token is issued.
- * A token without `expires_at` (e.g. one stored by an older version of the app)
- * counts as expired so it gets refreshed or re-connected.
+ * Check if a token is expired or about to expire
  */
 export function isTokenExpired(token?: OAuthToken): boolean {
-  if (!token?.expires_at) return true;
-  return Date.now() >= token.expires_at - TOKEN_EXPIRY_BUFFER;
-}
-
-// Shared between concurrent callers so the health check and the generator do
-// not both spend the same rotating refresh token.
-let refreshInFlight: Promise<OAuthToken | null> | null = null;
-
-async function performRefresh(refreshToken: string): Promise<OAuthToken | null> {
-  try {
-    const fresh = await api.refreshJiraToken(refreshToken);
-    return fresh ?? null;
-  } catch (error: any) {
-    console.error('Failed to refresh Jira token:', error?.message ?? error);
-    return null;
-  } finally {
-    refreshInFlight = null;
-  }
+  if (!token?.expires_in) return true;
+  return Date.now() > token.expires_in - TOKEN_EXPIRY_BUFFER;
 }
 
 /**
- * Ensure the Jira token is valid, refreshing it when needed.
- *
- * The returned token is a *new* object when a refresh happened: Atlassian
- * rotates refresh tokens, so the caller must persist the result — the old
- * refresh token stops working immediately.
- *
- * `force` refreshes even when the token has not expired yet. That is needed
- * when Atlassian rejects a token that is still within its lifetime (revoked
- * grant, changed permissions, …).
+ * Ensure Jira token is valid, refresh if needed
  */
-export async function ensureJiraTokenValid(
-  token?: OAuthToken,
-  options?: { force?: boolean }
-): Promise<OAuthToken | null> {
+export async function ensureJiraTokenValid(token?: OAuthToken): Promise<OAuthToken | null> {
   if (!token) return null;
 
-  if (!options?.force && !isTokenExpired(token)) return token;
-  if (!token.refresh_token) return null;
-
-  if (!refreshInFlight) {
-    refreshInFlight = performRefresh(token.refresh_token);
+  if (isTokenExpired(token)) {
+    if (!token.refresh_token) return null;
+    try {
+      return await api.refreshJiraToken(token.refresh_token);
+    } catch (error) {
+      console.error('Failed to refresh Jira token:', error);
+      return null;
+    }
   }
 
-  return refreshInFlight;
+  return token;
+}
+
+/**
+ * Get formatted token for authorization header
+ */
+export function getAuthorizationHeader(token: OAuthToken): string {
+  return `${token.token_type || 'Bearer'} ${token.access_token}`;
 }
 
 /**
@@ -105,4 +83,12 @@ export async function clearJiraToken(key: CryptoKey): Promise<void> {
   await mutatePayload(key, (payload) => {
     payload.jiraToken = undefined;
   });
+}
+
+export function getJiraRedirectUri(): string {
+  if (process.env.JIRA_REDIRECT_URI) return process.env.JIRA_REDIRECT_URI;
+  if (process.env.VERCEL_URL) {
+    return `https://${process.env.VERCEL_URL}/api/auth/jira/callback`;
+  }
+  return 'http://localhost:3000/api/auth/jira/callback';
 }
