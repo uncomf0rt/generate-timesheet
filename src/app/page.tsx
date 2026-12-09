@@ -169,15 +169,17 @@ export default function App() {
 
   const handleConfigChange = (key: keyof Config, value: any) => {
     if (!payload) return;
-    if (key === 'company') setPayload({ ...payload, company: value });
-    else if (key === 'adoOrg') setPayload({ ...payload, adoOrg: value });
-    else if (key === 'adoProject') setPayload({ ...payload, adoProject: value });
-    else if (key === 'adoEmail') setPayload({ ...payload, adoEmail: value });
-    else if (key === 'azurePat') setPayload({ ...payload, azurePat: value });
-    else if (key === 'autoFillFromExternal')
-      setPayload({ ...payload, autoFillFromExternal: value });
-    else if (key === 'startDate') setStartDate(value);
-    else if (key === 'endDate') setEndDate(value);
+    if (key === 'startDate') {
+      setStartDate(value);
+      return;
+    }
+    if (key === 'endDate') {
+      setEndDate(value);
+      return;
+    }
+    // Functional update so consecutive calls (e.g. org + project reset) don't
+    // overwrite each other with a stale payload snapshot.
+    setPayload((prev) => (prev ? { ...prev, [key]: value } : prev));
   };
 
   const handleEmployeeInfoChange = (field: keyof EmployeeInfo, value: string) => {
